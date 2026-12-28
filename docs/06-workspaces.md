@@ -187,6 +187,8 @@ must not drift.
 
 `zt start` never opens a second tab. If the workspace is running it focuses it;
 if the tab exists but nothing is running, the command is typed into that shell.
+"Running" is read from the pane as well as the registry, so a `tab-only`
+workspace with a live Claude in it is focused, not typed into.
 
 Registration also catches a collision that predates all of this: tab names were
 derived from the leaf folder, so `F:\a\api` and `F:\b\api` both wanted
@@ -198,10 +200,16 @@ assigns a distinct name, and `-Name` lets you choose your own.
 
 ## Why Stop types Ctrl+C
 
-There is no way to ask Zellij for the PID running in a pane, and no way to
-signal one. What there is, is injection — the mechanism this rig already proved
-works unfocused and minimised, at ~60 ms. So `zt stop` focuses the tab
-and types Ctrl+C, exactly as you would.
+There is no way to signal the process in a pane. What there is, is injection —
+the mechanism this rig already proved works unfocused and minimised, at ~60 ms.
+So `zt stop` types Ctrl+C into the tab, exactly as you would, without moving
+your view.
+
+For Claude it then waits, up to 15 s, until the pane is a shell again, and says
+so if it never is. A session with background shells or agents answers Ctrl+C
+with a "Background work is running" prompt; Stop chooses **Exit and stop tasks**,
+so that work ends with the session. `zt restart` types nothing until Claude has
+gone.
 
 Two things make that safe, both learned the hard way:
 
@@ -209,13 +217,9 @@ Two things make that safe, both learned the hard way:
   and `go-to-tab-name` are silent no-ops **that still exit 0**, so a Stop
   against a detached session would report success having done nothing. Every
   command that injects checks first and refuses.
-- **Focus is confirmed before typing.** `go-to-tab-name` returns when the
-  request is queued, not when the switch has happened, and `write` goes to
-  whatever pane is focused when the bytes arrive. Losing that race sends Ctrl+C
-  into a *different* tab — very possibly a live Claude session mid-turn. This
-  was observed during development: the first Stop reported success and the
-  target was still running. `Wait-ZtFocus` now polls `current-tab-info` until
-  the right tab is focused, and refuses to type if it never is.
+- **The keys are addressed to the pane**, not to whatever is focused. Where
+  Zellij cannot name the pane, `zt` focuses the tab and confirms the focus before
+  typing, because losing that race sends Ctrl+C into a *different* tab.
 
 The pane runs `pwsh -NoExit`, so what Stop leaves is a prompt in the right
 directory. The workspace is still there, just idle — which is why `zt restart`

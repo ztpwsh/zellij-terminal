@@ -18,7 +18,7 @@
 | `zt rm <id>` — also `remove`, `unregister`, `forget` | unregister; also stops it unless `-KeepRunning`. The **directory is untouched** |
 | `zt publish <id>` | promote a device entry to the shared config |
 | `zt start <id>` | open its tab and run it; `-Resume` for the previous Claude session |
-| `zt stop <id>` | Ctrl+C what's running, leave the tab as a shell |
+| `zt stop <id>` | Ctrl+C what's running, leave the tab as a shell; stops a Claude session's background tasks too |
 | `zt restart <id>` | stop, then resume; `-Fresh` for a new session |
 | `zt close <id>` | close the tab, keep the registration |
 | `zt move <id> <where>` | move its tab: `left`, `right`, `first` (just after home), `last`, or a position counting home as 1. Keys: `Ctrl+g`, `Alt+i` / `Alt+o`, `Ctrl+g` |

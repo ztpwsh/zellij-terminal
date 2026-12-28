@@ -15,7 +15,7 @@ What `zt` calls down to here for:
 | `zt diag` | `Collect-Diagnostics.ps1` |
 
 `zt start` into an existing tab, `zt stop` and `zt restart` do not call a script
-— they focus the tab and inject keystrokes, which has no script equivalent.
+— they inject keystrokes into its pane, which has no script equivalent.
 
 **Two callers deliberately bypass the module.** The macro pad runs
 `powershell.exe -NoProfile -File <script>` — a key press already costs ~458 ms

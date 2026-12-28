@@ -30,8 +30,8 @@ the list — a hook writes a small record, and `zt` picks it up.
   notes                stopped                claude   C:\code\notes
 ```
 
-**Stop, restart, park.** `zt stop api` sends Ctrl+C and leaves the tab as a
-shell. `zt restart api` **resumes the same Claude conversation** — the hook
+**Stop, restart, park.** `zt stop api` exits what is running, background tasks
+included, and leaves the tab as a shell. `zt restart api` **resumes the same Claude conversation** — the hook
 recorded its session id. `zt park` stops everything and remembers it; `zt
 restore` brings it back, resuming each conversation.
 

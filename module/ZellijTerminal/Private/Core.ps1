@@ -1577,37 +1577,185 @@ function Wait-ZtFocus {
     return $false
 }
 
+function Test-ZtClaudeCommandLine {
+    <#
+        Is this command line Claude Code itself?
+
+        Judged on the EXECUTABLE, never on the word appearing somewhere: the
+        shell zt opens is `pwsh -NoExit -Command "...; claude --name 'x'"`, and
+        that shell sitting at its prompt is exactly what must not match.
+        Zellij reports paths unquoted, so a path with spaces is read up to its
+        first `.exe`.
+    #>
+    param([string]$CommandLine)
+    if (-not $CommandLine) { return $false }
+
+    $m = [regex]::Match($CommandLine.Trim(), '^(?:"(?<exe>[^"]+)"|(?<exe>[^\s"\\/]+)(?=\s|$)|(?<exe>.+?\.(?:exe|cmd))(?=\s|$)|(?<exe>\S+))(?<rest>.*)$',
+                        [Text.RegularExpressions.RegexOptions]'IgnoreCase, Singleline')
+    if (-not $m.Success) { return $false }
+    $leaf = ($m.Groups['exe'].Value -split '[\\/]')[-1]
+    if ($leaf -match '^claude(\.exe|\.cmd)?$') { return $true }
+    # The npm install runs under node.
+    return ($leaf -match '^node(\.exe)?$' -and $m.Groups['rest'].Value -match '[\\/]claude-code[\\/]')
+}
+
+function Get-ZtTabPanes {
+    <#
+        The terminal panes of one tab, with what is running in each RIGHT NOW.
+
+        `list-panes` reports pane_command from the live process, so it reads
+        claude.exe while Claude is up and pwsh once it has gone. That holds with
+        no live record, and when a tab's name no longer matches its contents.
+        Measured on 0.46.1. Empty when Zellij cannot say.
+    #>
+    param([string]$Session, [string]$Tab)
+
+    $r = Invoke-ZtZellij -Session $Session -ZArgs @('list-panes', '--all', '--json')
+    if (-not $r.Ok -or -not $r.Output) { return }
+    try { $panes = @($r.Output | ConvertFrom-Json -ErrorAction Stop) } catch { return }
+
+    foreach ($p in $panes) {
+        if ((Get-ZtProp $p 'is_plugin') -or (Get-ZtProp $p 'exited')) { continue }
+        if ((Get-ZtTabBase (Get-ZtProp $p 'tab_name')) -ne $Tab) { continue }
+        [pscustomobject]@{
+            Id      = "terminal_$(Get-ZtProp $p 'id')"
+            Focused = [bool](Get-ZtProp $p 'is_focused')
+            Command = Get-ZtProp $p 'pane_command'
+        }
+    }
+}
+
+function Get-ZtTabClaude {
+    <#
+        Is Claude running in this tab, and in which pane? $null means no.
+
+        Asks the pane first. Only where Zellij does not report a live command
+        does it fall back to the process table, matching the --name zt starts
+        every session with; Pane is empty then.
+    #>
+    param([string]$Session, [string]$Tab, [string]$Prefix = 'claude-')
+
+    $panes = @(Get-ZtTabPanes -Session $Session -Tab $Tab)
+    foreach ($p in $panes) {
+        if (Test-ZtClaudeCommandLine $p.Command) { return [pscustomobject]@{ Pane = $p.Id } }
+    }
+    if ($panes.Count -gt 0 -and @($panes | Where-Object { -not $_.Command }).Count -eq 0) { return $null }
+
+    $name = [regex]::Escape((Get-ZtSessionName -Tab $Tab -Prefix $Prefix))
+    foreach ($c in @(Get-CimInstance Win32_Process -Filter "Name='claude.exe' OR Name='node.exe'" -ErrorAction SilentlyContinue)) {
+        if ((Test-ZtClaudeCommandLine $c.CommandLine) -and
+            $c.CommandLine -match "\s--name[\s=]+[`"']?$name[`"']?(\s|$)") {
+            return [pscustomobject]@{ Pane = '' }
+        }
+    }
+    return $null
+}
+
+function Test-ZtExitPrompt {
+    <#
+        Claude's "Background work is running" dialog, which is what a session
+        with a background shell or agent answers Ctrl+C - and /exit - with. It
+        waits for Enter; another Ctrl+C only dismisses it. That is the whole of
+        "Claude ignored the Ctrl+C". Its first option is "Exit and stop tasks".
+    #>
+    param([string]$Screen)
+    return ($Screen -match 'Background work is running' -and $Screen -match '1\.\s*Exit and stop')
+}
+
+function Stop-ZtTabClaude {
+    <#
+        Exit the Claude in a tab and WAIT until it has gone. Returns Stopped,
+        and AnsweredPrompt when background work was stopped with it.
+
+        Each round looks before it types: the dialog gets Enter, anything else
+        gets Ctrl+C twice (one clears the input or interrupts a turn, the second
+        exits). Nothing more is sent once Claude has left the pane.
+    #>
+    param(
+        [string]$Session,
+        [string]$Tab,
+        [string]$Prefix = 'claude-',
+        [int]$TimeoutSeconds = 15
+    )
+
+    $result   = [pscustomobject]@{ Stopped = $false; Sent = $true; AnsweredPrompt = $false }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextKeys = Get-Date
+
+    while ($true) {
+        $c = Get-ZtTabClaude -Session $Session -Tab $Tab -Prefix $Prefix
+        if (-not $c) { $result.Stopped = $true; return $result }
+        if ((Get-Date) -ge $deadline) { return $result }
+
+        $dialog = $false
+        if ($c.Pane) {
+            $dialog = Test-ZtExitPrompt (Invoke-ZtZellij -Session $Session -ZArgs @('dump-screen', '--pane-id', $c.Pane)).Output
+        }
+        if ($dialog) {
+            Send-ZtKeys -Session $Session -Tab $Tab -Pane $c.Pane -Enter | Out-Null
+            $result.AnsweredPrompt = $true
+            Start-Sleep -Milliseconds 500
+        } elseif ((Get-Date) -ge $nextKeys) {
+            if (-not (Send-ZtKeys -Session $Session -Tab $Tab -Pane $c.Pane -Bytes @(3))) {
+                $result.Sent = $false
+                return $result
+            }
+            Start-Sleep -Milliseconds 300
+            Send-ZtKeys -Session $Session -Tab $Tab -Pane $c.Pane -Bytes @(3) | Out-Null
+            # Long enough for a slow exit, or for the dialog to be drawn.
+            $nextKeys = (Get-Date).AddSeconds(4)
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 function Send-ZtKeys {
     <#
-        Type into a tab. Focus first, and wait for the focus to be real: `write`
-        and `write-chars` go to the FOCUSED pane, the same trap as close-tab and
-        rename-tab. Returns $false if the target could not be focused, and
+        Type into a tab. Returns $false if the target could not be reached, and
         callers must treat that as a failure rather than reporting success.
+
+        By PANE ID where Zellij will name the pane, which moves no focus and has
+        no race. Otherwise focus first, and wait for the focus to be real: bare
+        `write` and `write-chars` go to the FOCUSED pane, the same trap as
+        close-tab and rename-tab.
     #>
     param(
         [string]$Session,
         [string]$Tab,
         [string]$Text,
         [switch]$Enter,
-        [int[]]$Bytes
+        [int[]]$Bytes,
+
+        # A pane id (terminal_3). Default: the tab's focused pane.
+        [string]$Pane
     )
 
-    $f = Invoke-ZtZellij -Session $Session -ZArgs @('go-to-tab-name', (Get-ZtLiveTabName -Session $Session -Base $Tab))
-    if (-not $f.Ok) { return $false }
-    if (-not (Wait-ZtFocus -Session $Session -Tab $Tab)) { return $false }
+    if (-not $Pane) {
+        $panes = @(Get-ZtTabPanes -Session $Session -Tab $Tab)
+        $pick  = @($panes | Where-Object { $_.Focused }) + $panes | Select-Object -First 1
+        if ($pick) { $Pane = $pick.Id }
+    }
 
-    if ($Bytes) {
-        foreach ($b in $Bytes) {
-            Invoke-ZtZellij -Session $Session -ZArgs @('write', "$b") | Out-Null
-        }
+    $to = @()
+    if ($Pane) {
+        $to = @('--pane-id', $Pane)
+    } else {
+        $f = Invoke-ZtZellij -Session $Session -ZArgs @('go-to-tab-name', (Get-ZtLiveTabName -Session $Session -Base $Tab))
+        if (-not $f.Ok) { return $false }
+        if (-not (Wait-ZtFocus -Session $Session -Tab $Tab)) { return $false }
+    }
+
+    $ok = $true
+    foreach ($b in @($Bytes | Where-Object { $null -ne $_ })) {
+        $ok = (Invoke-ZtZellij -Session $Session -ZArgs (@('write') + $to + "$b")).Ok -and $ok
     }
     if ($Text) {
-        Invoke-ZtZellij -Session $Session -ZArgs @('write-chars', $Text) | Out-Null
+        $ok = (Invoke-ZtZellij -Session $Session -ZArgs (@('write-chars') + $to + $Text)).Ok -and $ok
     }
     if ($Enter) {
-        Invoke-ZtZellij -Session $Session -ZArgs @('write', '13') | Out-Null
+        $ok = (Invoke-ZtZellij -Session $Session -ZArgs (@('write') + $to + '13')).Ok -and $ok
     }
-    return $true
+    return $ok
 }
 
 # ---------------------------------------------------------------------------

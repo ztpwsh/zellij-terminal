@@ -115,11 +115,11 @@ avoids the same trap.
 
 ### D7 — Stop injects Ctrl+C rather than signalling a process
 
-There is no way to ask Zellij for the PID running in a pane and no way to signal
-one. What there is, is injection, which this rig had already proved works with
-the terminal unfocused or minimised, at about 60 ms. So `zt stop` focuses
-the tab and types Ctrl+C, exactly as you would — twice, with a gap, because
-Claude Code treats a single Ctrl+C as "clear the input line" and only exits on
+There is no way to signal the process in a pane. What there is, is injection,
+which this rig had already proved works with the terminal unfocused or
+minimised, at about 60 ms. So `zt stop` types Ctrl+C into the tab's pane, exactly
+as you would — twice, with a gap, because Claude Code treats a single Ctrl+C as
+"clear the input line" and only exits on
 the second. The pane runs `pwsh -NoExit`, so what is left behind is a prompt in
 the right directory, which is what makes `zt restart` a matter of typing the
 command back in and `zt close` a separate verb.

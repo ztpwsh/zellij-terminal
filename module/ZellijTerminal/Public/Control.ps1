@@ -1,11 +1,11 @@
 <#
     Control - start, stop, restart, move between, attach.
 
-    A note on how Stop works, because it is not obvious. There is no way to ask
-    Zellij for the PID running in a pane, and no way to signal one. What there
-    is, is injection: focus the tab and write bytes into it, which this rig has
-    already proved works even when the terminal is unfocused or minimised
-    (measured at ~60 ms). So Stop types Ctrl+C, exactly as you would.
+    A note on how Stop works, because it is not obvious. There is no way to
+    signal the process in a pane. What there is, is injection: write bytes to
+    the pane, which works even when the terminal is unfocused or minimised
+    (measured at ~60 ms). So Stop types Ctrl+C, exactly as you would, and then
+    asks Zellij what the pane is running to find out whether it took.
 
     That has one hard prerequisite: a client must be ATTACHED. With nothing
     attached, write / write-chars / go-to-tab-name are silent no-ops that still
@@ -46,6 +46,10 @@ function Start-ZellijTerminal {
         # Create the tab but do not run anything in it.
         [switch]$NoCommand,
 
+        # Leave the view where it is when the tab already exists. zt restart
+        # passes this; creating a tab always focuses it.
+        [switch]$NoFocus,
+
         [string]$Session = 'claude',
         [string]$Prefix  = 'claude-'
     )
@@ -72,6 +76,17 @@ function Start-ZellijTerminal {
 
     if ($ws.State -eq 'running') {
         Write-Host "'$($ws.Id)' is already running - focusing it." -ForegroundColor Yellow
+        Invoke-ZtZellij -Session $Session -ZArgs @('go-to-tab-name', (Get-ZtLiveTabName -Session $Session -Base $ws.Tab)) | Out-Null
+        return
+    }
+
+    # The registry can say tab-only or stale while a Claude is alive in the tab:
+    # the record is only as good as the hook that wrote it. Typing the launch
+    # command would then send it to that Claude as a message, so ask the pane.
+    if (($ws.State -eq 'tab-only' -or $ws.State -eq 'stale') -and
+        (Get-ZtTabClaude -Session $Session -Tab $ws.Tab -Prefix $Prefix)) {
+        Write-Host ("Claude is already running in tab '$($ws.Tab)' - focusing it, nothing typed. " +
+                    "To replace it: zt restart $($ws.Id)") -ForegroundColor Yellow
         Invoke-ZtZellij -Session $Session -ZArgs @('go-to-tab-name', (Get-ZtLiveTabName -Session $Session -Base $ws.Tab)) | Out-Null
         return
     }
@@ -123,9 +138,11 @@ function Start-ZellijTerminal {
 
         if ($cmd) {
             if (-not (Send-ZtKeys -Session $Session -Tab $ws.Tab -Text $cmd -Enter)) {
-                Write-Error ("Could not focus tab '$($ws.Tab)', so nothing was typed. The command " +
-                             "would otherwise have been typed into whatever tab is focused.")
+                Write-Error "Could not reach tab '$($ws.Tab)', so '$($ws.Id)' was not started."
                 return
+            }
+            if (-not $NoFocus) {
+                Invoke-ZtZellij -Session $Session -ZArgs @('go-to-tab-name', (Get-ZtLiveTabName -Session $Session -Base $ws.Tab)) | Out-Null
             }
             Set-ZtLive -Key $ws.Key -Cwd $ws.Path -Tab $ws.Tab -Kind $ws.Kind -SessionId $sid
             Write-Host "Started '$($ws.Id)' in its existing tab." -ForegroundColor Green
@@ -160,7 +177,10 @@ function Stop-ZellijTerminal {
         Stop what is running in a workspace, leaving the tab as a shell.
 
     .DESCRIPTION
-        Types Ctrl+C into the tab. The pane runs pwsh -NoExit, so what you are
+        Types Ctrl+C into the tab, without moving your view. For Claude it then
+        waits for the exit, and answers the "Background work is running" prompt
+        with "Exit and stop tasks" - so background shells and agents in that
+        session stop too. The pane runs pwsh -NoExit, so what you are
         left with is a prompt in the right directory - the workspace is still
         there, just idle. Use Remove-ZellijTerminalTab to close the tab itself,
         or Unregister-ZellijTerminal to forget the workspace entirely.
@@ -194,30 +214,39 @@ function Stop-ZellijTerminal {
 
     if (-not $PSCmdlet.ShouldProcess("tab '$($ws.Tab)'", "Send Ctrl+C to stop '$($ws.Id)'")) { return }
 
-    # Twice, with a gap: Claude Code treats a single Ctrl+C as "clear the input
-    # line" and only exits on a second one. For a plain command the second is
-    # harmless at a bare prompt.
+    if (Get-ZtTabClaude -Session $Session -Tab $ws.Tab -Prefix $Prefix) {
+        $r = Stop-ZtTabClaude -Session $Session -Tab $ws.Tab -Prefix $Prefix
+        if (-not $r.Sent) {
+            Write-Error "Could not reach tab '$($ws.Tab)', so '$($ws.Id)' was not stopped."
+            return
+        }
+        if (-not $r.Stopped) {
+            # The live record stays: the session is alive, and deleting its
+            # record is what turned it into a 'tab-only' nobody could resume.
+            Write-Error ("Claude is still running in tab '$($ws.Tab)' after 15 s of being asked to exit. " +
+                         "Look at the tab - it may be showing a prompt.")
+            return
+        }
+        Remove-ZtLive $ws.Key
+        Write-Host "Stopped '$($ws.Id)' - tab '$($ws.Tab)' is now a shell." -ForegroundColor Green
+        if ($r.AnsweredPrompt) {
+            Write-Host '  It had background work running; that was stopped with it.' -ForegroundColor Yellow
+        }
+        return
+    }
+
+    # Not Claude. Twice, with a gap; at a bare prompt the second is harmless.
     if (-not (Send-ZtKeys -Session $Session -Tab $ws.Tab -Bytes @(3))) {
-        Write-Error ("Could not focus tab '$($ws.Tab)', so nothing was sent. Refusing to report a " +
-                     "stop that did not happen - Ctrl+C would have gone to whatever tab is focused.")
+        Write-Error "Could not reach tab '$($ws.Tab)', so '$($ws.Id)' was not stopped."
         return
     }
     Start-Sleep -Milliseconds 300
     Send-ZtKeys -Session $Session -Tab $ws.Tab -Bytes @(3) | Out-Null
 
-    # SAY WHAT WAS SENT, NOT WHAT WAS ACHIEVED. Ctrl+C arriving in the right tab
-    # is the whole of what this can observe: whether the program took it, took
-    # it slowly, or ignored it is not visible from out here. This used to print
-    # "Stopped 'x' - tab 'x' is now a shell", a claim about the other end of the
-    # wire that nothing checked.
-    #
-    # The live record is what `zt` reads to decide the state, so it is removed:
-    # the session was told to stop and the record would otherwise outlive the
-    # truth either way. The hook rewrites it in seconds if the session is still
-    # alive, which is the self-correcting half.
+    # SAY WHAT WAS SENT, NOT WHAT WAS ACHIEVED. For an arbitrary command there
+    # is no telling "took it" from "ignored it" out here.
     Remove-ZtLive $ws.Key
     Write-Host "Sent Ctrl+C twice to tab '$($ws.Tab)' for '$($ws.Id)'." -ForegroundColor Green
-    Write-Host "  Run zt to see whether it took - a session that ignores it stays listed as running." -ForegroundColor DarkGray
 }
 
 function Restart-ZellijTerminal {
@@ -258,45 +287,38 @@ function Restart-ZellijTerminal {
     $sessionId = $ws.Session
     if (-not $sessionId) { $sessionId = Get-ZtEndedSessionId $ws.Key }
 
-    if ($ws.State -eq 'running' -or $ws.State -eq 'tab-only') {
-        # Read the record before Stop deletes it: its pid is the claude process,
-        # and that process exiting is the only honest signal that the shell has
-        # the keyboard back. A fixed 400 ms was not it - Claude takes longer
-        # than that to shut down, so the resume command was typed into the
-        # dying Claude and lost, and restart only worked the SECOND time, when
-        # there was nothing left to quit.
-        $rec = $null
-        foreach ($l in @(Get-ZtLive)) {
-            if ((Get-ZtProp $l 'key') -eq $ws.Key) { $rec = $l; break }
-        }
+    $claude = $null
+    if ($ws.State -in @('running', 'tab-only', 'stale')) {
+        $claude = Get-ZtTabClaude -Session $Session -Tab $ws.Tab -Prefix $Prefix
+    }
 
+    if ($claude -or $ws.State -eq 'running' -or $ws.State -eq 'tab-only') {
+        # Stop waits for Claude to leave the pane, and that is the only honest
+        # signal that the shell has the keyboard back: a fixed wait typed the
+        # resume command into a Claude that was still there.
         Stop-ZellijTerminal -Name $ws.Id -Session $Session -Prefix $Prefix -Confirm:$false
 
-        if ($rec -and (Get-ZtProp $rec 'pid')) {
-            $deadline = (Get-Date).AddSeconds(15)
-            while ((Test-ZtLiveRecordAlive $rec) -and (Get-Date) -lt $deadline) {
-                Start-Sleep -Milliseconds 200
-            }
-            if (Test-ZtLiveRecordAlive $rec) {
-                # Typing now would land in Claude's input box, not the shell.
-                Write-Error ("'$($ws.Id)' was sent Ctrl+C but its process (pid $(Get-ZtProp $rec 'pid')) " +
-                             "is still running after 15 s, so nothing was typed. Run zt restart again " +
-                             "once it has exited.")
-                return
-            }
-            # The process is gone; give the pane's shell a moment to draw its prompt.
-            Start-Sleep -Milliseconds 500
-        } else {
-            # No pid to watch - a pwsh workspace, or a record the hook never
-            # filled in. Nothing better than a generous guess.
-            Start-Sleep -Milliseconds 1500
+        if (Get-ZtTabClaude -Session $Session -Tab $ws.Tab -Prefix $Prefix) {
+            Write-Error "Not restarting '$($ws.Id)': Claude is still in its tab, so nothing was typed."
+            return
         }
+
+        # With no live record the id above is from some EARLIER session. The one
+        # just stopped has now recorded its own on the way out.
+        if ($claude -and -not $ws.Session) {
+            $ended = Get-ZtEndedSessionId $ws.Key
+            if ($ended) { $sessionId = $ended }
+        }
+
+        # Let the shell draw its prompt. Longer for a plain command, whose exit
+        # nothing here can see.
+        if ($claude) { Start-Sleep -Milliseconds 500 } else { Start-Sleep -Milliseconds 1500 }
     }
 
     $resume = $false
     if (-not $Fresh -and $ws.Kind -eq 'claude' -and $sessionId) { $resume = $true }
 
-    $startArgs = @{ Name = $ws.Id; Session = $Session; Prefix = $Prefix; Resume = $resume; Confirm = $false }
+    $startArgs = @{ Name = $ws.Id; Session = $Session; Prefix = $Prefix; Resume = $resume; NoFocus = $true; Confirm = $false }
     if ($resume) { $startArgs['SessionId'] = $sessionId }
     Start-ZellijTerminal @startArgs
 }

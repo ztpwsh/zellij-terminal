@@ -105,9 +105,8 @@ That is why:
   reliable, so the flag is honest about being partial.
 - The hook renames **only with `-t <id>`, and only a tab it has positively
   identified.** It appends an activity glyph — `claude-web-api ~` — so the tab
-  itself says what its session is doing. There is still no pane-to-tab lookup on
-  the CLI (`dump-layout` shows tabs and panes but no pane ids), so it resolves
-  its tab by name, walking up from the cwd to the first ancestor that has one,
+  itself says what its session is doing. It
+  resolves its tab by name, walking up from the cwd to the first ancestor that has one,
   and renames nothing when that finds nothing. Colour cannot go in the name:
   zjstatus substitutes `{name}` as plain text, so markup there prints
   literally. Colour is still piped to zjstatus, which is also what
@@ -115,8 +114,8 @@ That is why:
   [thoo/claude-code-zellij-status](https://github.com/thoo/claude-code-zellij-status),
   bash and jq rather than PowerShell, reaching the same conclusion by a
   different route.
-- `Send-ZtKeys` in `module/ZellijTerminal/Private/Core.ps1` focuses and then
-  *waits* before typing (see "Injection" below).
+- `Send-ZtKeys` in `module/ZellijTerminal/Private/Core.ps1` types by
+  pane id, or focuses and *waits* where it cannot (see "Injection" below).
 
 ---
 
@@ -375,26 +374,28 @@ session, which is exactly the semantics wanted for "answer the thing I am lookin
 at". Anything aimed at a *named* tab pays the focused-tab tax from the top of
 this page, and that is where the care goes:
 
-- `Send-ZtKeys` focuses with `go-to-tab-name`, then calls `Wait-ZtFocus`, which
-  polls `current-tab-info` until the right tab is really focused and returns
-  `$false` if it never is. `go-to-tab-name` returns when the request is *queued*,
-  not when the switch has happened, and `write` goes to whatever pane is focused
-  **when the bytes arrive**. Losing that race sends Ctrl+C into a different tab —
-  very possibly a live Claude session mid-turn. That was observed during
-  development: the first `zt stop` reported success and the target was still
-  running.
-- Callers treat a focus failure as a failure. `Stop-ZellijTerminal` refuses to
+- `Send-ZtKeys` asks `list-panes --all --json` for the tab's pane id and writes
+  with `--pane-id`, which moves no focus and has no race. Measured on 0.46.1,
+  typing into several background tabs while the view stayed put.
+- Where Zellij will not name the pane it falls back to focusing: `go-to-tab-name`,
+  then `Wait-ZtFocus`, which polls `current-tab-info` and gives up rather than
+  type blind. `go-to-tab-name` returns when the request is *queued*, and a bare
+  `write` goes to whatever pane is focused **when the bytes arrive**. Losing that
+  race sent Ctrl+C into a different tab during development.
+- Callers treat an unreachable tab as a failure. `Stop-ZellijTerminal` refuses to
   report a stop it could not deliver.
 - `Stop` sends Ctrl+C **twice**, 300 ms apart: Claude Code treats a single Ctrl+C
-  as "clear the input line" and only exits on the second. At a bare prompt the
-  second one is harmless.
+  as "clear the input line" and only exits on the second. With background work
+  running, neither that nor `/exit` exits: Claude opens a "Background work is
+  running" dialog and waits for Enter. `Stop` answers it, then watches the
+  pane's live command until Claude has gone.
 - The pane runs `pwsh -NoExit`, so a stop leaves a prompt in the right directory
   rather than a vanished tab — which is what lets `zt restart` simply type the
   command back in.
 
-`--pane-id` does exist on `write`, `write-chars` and `send-keys`. It is not used
-here, because nothing maps a tab name to a pane id, and a hook has no way to
-learn its own pane — the same missing lookup that rules out renaming tabs.
+The same `list-panes` output carries `pane_command`, the live process in the
+pane, and that is how `zt` knows a Claude is there when no record says so. The
+hook still does not use pane ids; it addresses its tab by name.
 
 ---
 

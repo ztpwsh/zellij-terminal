@@ -466,3 +466,131 @@ Describe 'Tabs in bar order, and zt move' {
         $tab | Should -Match "(?s)Invoke-Zellij @\('list-tabs'\).*?Sort-Object.*?Invoke-Zellij @\('query-tab-names'\)"
     }
 }
+
+Describe 'zt never types a launch command into a live Claude' {
+    # A session with background work answers Ctrl+C - and /exit - with a dialog
+    # that waits for Enter. Stop read that as done, Restart typed the launch
+    # command, and it arrived in Claude as a message. The fake below holds one
+    # tab with no live record, which is where nothing used to look at all.
+
+    BeforeAll {
+        Import-Module (Join-Path $PSScriptRoot '..\module\ZellijTerminal\ZellijTerminal.psd1') -Force
+
+        $script:Shell  = "C:\Program Files\PowerShell\7\pwsh.exe -NoExit -Command x; claude --name 'web-api'"
+        $script:Claude = 'C:\Users\me\.local\bin\claude.exe --name web-api'
+        $script:FakeTab = {
+            param($Session, $ZArgs)
+            $out = ''
+            switch ($ZArgs[0]) {
+                'list-panes' {
+                    $cmd = $script:Shell
+                    if ($script:Up) { $cmd = $script:Claude }
+                    $out = ConvertTo-Json @(
+                        @{ id = 7; is_plugin = $true;  exited = $false; is_focused = $false; tab_name = 'web-api v' }
+                        @{ id = 3; is_plugin = $false; exited = $false; is_focused = $true;  tab_name = 'web-api v'; pane_command = $cmd }
+                        @{ id = 4; is_plugin = $false; exited = $false; is_focused = $true;  tab_name = 'docs'; pane_command = $script:Claude }
+                    )
+                }
+                'dump-screen' {
+                    if ($script:Dialog) { $out = "Background work is running`n > 1. Exit and stop tasks`n 2. Move to background and exit" }
+                }
+                'write' {
+                    $script:Sent += "$($ZArgs[1..2] -join ' ') $($ZArgs[3])"
+                    if ($ZArgs[3] -eq '3') {
+                        $script:CtrlC++
+                        if ($script:Dialog) { $script:Dialog = $false }
+                        elseif ($script:CtrlC % 2 -eq 0 -and -not $script:Stubborn) {
+                            if ($script:Background) { $script:Dialog = $true } else { $script:Up = $false }
+                        }
+                    }
+                    if ($ZArgs[3] -eq '13' -and $script:Dialog) { $script:Dialog = $false; $script:Up = $false }
+                }
+                'write-chars' { $script:Typed += [pscustomobject]@{ Text = $ZArgs[-1]; IntoClaude = $script:Up } }
+                'go-to-tab-name' { $script:Focused++ }
+            }
+            return [pscustomobject]@{ Ok = $true; Output = $out }
+        }
+    }
+
+    BeforeEach {
+        $script:Up = $true; $script:Dialog = $false; $script:Background = $false; $script:Stubborn = $false
+        $script:CtrlC = 0; $script:Focused = 0; $script:Sent = @(); $script:Typed = @()
+        $script:State = 'tab-only'; $script:Ended = $null
+        Mock -ModuleName ZellijTerminal Invoke-ZtZellij $script:FakeTab
+        Mock -ModuleName ZellijTerminal Test-ZtClientAttached { $true }
+        Mock -ModuleName ZellijTerminal Remove-ZtLive { }
+        Mock -ModuleName ZellijTerminal Set-ZtLive { }
+        Mock -ModuleName ZellijTerminal Start-Sleep { }
+        Mock -ModuleName ZellijTerminal Get-ZtEndedSessionId { if ($script:Up) { 'older' } else { 'just-stopped' } }
+        Mock -ModuleName ZellijTerminal Test-ZtClaudeTranscript { $true }
+        Mock -ModuleName ZellijTerminal Get-CimInstance { }
+        Mock -ModuleName ZellijTerminal Resolve-ZtTarget {
+            [pscustomobject]@{ Id = 'web-api'; Key = 'k'; Tab = 'web-api'; State = $script:State; Kind = 'claude'
+                               Path = 'C:\code\web-api'; Session = $null; Command = '' }
+        }
+    }
+
+    It 'judges a command line by its executable: <Line>' -ForEach @(
+        @{ Line = 'C:\Users\a b\.local\bin\claude.exe --name x'; Want = $true }
+        @{ Line = '"C:\Users\a b\.local\bin\claude.exe" --name x'; Want = $true }
+        @{ Line = 'claude --resume 1'; Want = $true }
+        @{ Line = 'C:\Program Files\nodejs\node.exe C:\npm\node_modules\@anthropic-ai\claude-code\cli.js'; Want = $true }
+        @{ Line = "C:\Program Files\PowerShell\7\pwsh.exe -NoExit -Command claude --name 'x'"; Want = $false }
+        @{ Line = 'pwsh -NoExit -Command C:\bin\claude.exe'; Want = $false }
+        @{ Line = 'C:\Program Files\nodejs\node.exe server.js'; Want = $false }
+        @{ Line = ''; Want = $false }
+    ) {
+        & (Get-Module ZellijTerminal) { param($l) Test-ZtClaudeCommandLine $l } $Line | Should -Be $Want
+    }
+
+    It 'start leaves a live Claude alone when the state is <_>' -ForEach 'tab-only', 'stale' {
+        $script:State = $_
+        Start-ZellijTerminal web-api -Confirm:$false 6>$null
+        $script:Typed.Count | Should -Be 0
+        $script:Sent.Count  | Should -Be 0
+    }
+
+    It 'start types into the tab once it is a shell' {
+        $script:Up = $false
+        Start-ZellijTerminal web-api -Confirm:$false 6>$null
+        $script:Typed.Text | Should -Be "claude --name 'web-api'"
+    }
+
+    It 'stop answers the background-work dialog, in that pane, without moving focus' {
+        $script:Background = $true
+        Stop-ZellijTerminal web-api -Confirm:$false 6>$null
+        $script:Up      | Should -BeFalse
+        $script:Focused | Should -Be 0
+        $script:Sent    | Should -Be @('--pane-id terminal_3 3', '--pane-id terminal_3 3', '--pane-id terminal_3 13')
+        Should -Invoke -ModuleName ZellijTerminal Remove-ZtLive -Times 1
+    }
+
+    It 'restart types only after Claude has gone, and resumes the session just stopped' {
+        $script:Background = $true
+        Restart-ZellijTerminal web-api -Confirm:$false 6>$null
+        $script:Typed.Count      | Should -Be 1
+        $script:Typed.IntoClaude | Should -BeFalse
+        $script:Typed.Text       | Should -Match '--resume just-stopped '
+        $script:Focused          | Should -Be 0
+    }
+
+    It 'restart types nothing, and keeps the record, when Claude will not exit' {
+        $script:Stubborn = $true
+        # The clock jumps rather than the test waiting out the real deadline.
+        $script:Now = [datetime]'2026-01-01'
+        Mock -ModuleName ZellijTerminal Get-Date { $script:Now = $script:Now.AddSeconds(1); $script:Now }
+        Restart-ZellijTerminal web-api -Confirm:$false -ErrorAction SilentlyContinue -ErrorVariable errs 6>$null
+        "$errs" | Should -Match 'still running' -Because 'it must say so'
+        $script:Typed.Count | Should -Be 0
+        Should -Invoke -ModuleName ZellijTerminal Remove-ZtLive -Times 0
+    }
+
+    It 'falls back to the process table, by --name, when Zellij reports no command' {
+        $script:Claude = $null
+        Mock -ModuleName ZellijTerminal Get-CimInstance { [pscustomobject]@{ CommandLine = '"C:\bin\claude.exe" --name web-api' } }
+        try {
+            & (Get-Module ZellijTerminal) { [bool](Get-ZtTabClaude -Session s -Tab web-api) } | Should -BeTrue
+            & (Get-Module ZellijTerminal) { [bool](Get-ZtTabClaude -Session s -Tab web) }     | Should -BeFalse
+        } finally { $script:Claude = 'C:\Users\me\.local\bin\claude.exe --name web-api' }
+    }
+}
