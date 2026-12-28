@@ -152,3 +152,67 @@ Describe 'zt check reports versions without changing them' {
         $script:TestSetup | Should -Not -Match 'Invoke-WebRequest'
     }
 }
+
+Describe 'zt check names itself, and what differs' {
+
+    BeforeAll {
+        # The script runs the whole rig check on load, so lift out only the
+        # functions under test.
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($script:TestSetup, [ref]$null, [ref]$null)
+        foreach ($n in 'Get-PublishedZtVersion', 'Compare-ConfigText', 'Format-ConfigLines') {
+            $fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n }, $true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        $script:Repo = "// a comment`nsimplified_ui true`nkeybinds {`n    bind `"F1`" { X; }`n}"
+    }
+
+    It 'puts the version in the heading' {
+        $script:TestSetup | Should -Match ([regex]::Escape('"zt $ztVersion - layer check"'))
+    }
+
+    It 'asks nothing when offline' {
+        $script:TestSetup | Should -Match '(?s)if \(\$ztVersion -and -not \$Offline\) \{\s*\$latestZt = Get-PublishedZtVersion'
+    }
+
+    It 'reads the published version from main of the repo the manifest names' {
+        Mock Invoke-RestMethod { "@{ ModuleVersion     = '1.2.3' }" }
+        Get-PublishedZtVersion "ProjectUri   = 'https://github.com/acme/zellij-terminal'" | Should -Be ([version]'1.2.3')
+        Should -Invoke Invoke-RestMethod -ParameterFilter { $Uri -like 'https://raw.githubusercontent.com/acme/zellij-terminal/main/*' }
+    }
+
+    It 'has no answer, rather than an error, when GitHub does not' {
+        Mock Invoke-RestMethod { throw 'offline' }
+        Get-PublishedZtVersion "ProjectUri = 'https://github.com/acme/zellij-terminal'" | Should -BeNullOrEmpty
+        Get-PublishedZtVersion 'no uri here' | Should -BeNullOrEmpty
+    }
+
+    It 'ignores comments, spacing and line endings' {
+        (Compare-ConfigText -Deployed "simplified_ui   true`r`n`r`nkeybinds {`r`nbind `"F1`" { X; }`r`n}" -Repo $script:Repo).Same | Should -BeTrue
+    }
+
+    It 'separates your additions from lines you lack' {
+        $d = Compare-ConfigText -Deployed "$($script:Repo)`nshow_startup_tips false" -Repo $script:Repo
+        $d.Same    | Should -BeFalse
+        $d.Extra   | Should -Be @('show_startup_tips false')
+        $d.Missing | Should -HaveCount 0
+
+        $d = Compare-ConfigText -Deployed ($script:Repo -replace 'simplified_ui true', 'simplified_ui false') -Repo $script:Repo
+        $d.Extra   | Should -Be @('simplified_ui false')
+        $d.Missing | Should -Be @('simplified_ui true')
+    }
+
+    It 'survives an empty deployed file, and notices reordering' {
+        (Compare-ConfigText -Deployed '' -Repo $script:Repo).Missing | Should -HaveCount 4
+        $d = Compare-ConfigText -Deployed "b`na" -Repo "a`nb"
+        $d.Same | Should -BeFalse
+        ($d.Extra.Count + $d.Missing.Count) | Should -Be 0
+    }
+
+    It 'caps a long list and says how much it left out' {
+        Format-ConfigLines (1..7 | ForEach-Object { "l$_" }) | Should -Be 'l1 | l2 | l3 | l4 | l5 | and 2 more'
+    }
+
+    It 'never advises copying over the deployed config' {
+        $script:TestSetup | Should -Not -Match 'copy it to \$zjCfg'
+    }
+}

@@ -106,6 +106,10 @@ function Start-ZellijTerminal {
             if ($Resume) {
                 if ($sid -and (Test-ZtClaudeTranscript $sid)) {
                     $cmd = "$base --resume $sid --name '$sessionName'"
+                } elseif ($sid -and -not (Test-ZtClaudeHistory $ws.Path)) {
+                    # Nor was anything else in this folder, so there is nothing
+                    # to continue and nothing lost by starting clean.
+                    $sid = $null
                 } elseif ($sid) {
                     # Recorded but never saved - nothing was typed in it. The
                     # conversation worth getting back is the last one that WAS
@@ -259,9 +263,20 @@ function Restart-ZellijTerminal {
         you get the same conversation back rather than a blank one. -Fresh
         opts out.
 
+        -All does every open Claude workspace that is idle, which is how
+        running sessions pick up a Claude Code update. One that is mid-turn, has
+        background work, or is waiting for an answer is left alone and listed
+        with the reason, and so is the one you run this from. Restart those by
+        name when they are done. If Claude does not report a status, it is
+        restarted. Text typed but not sent is lost.
+
     .EXAMPLE
         zt restart api
         Restart-ZellijTerminal api -Fresh
+
+    .EXAMPLE
+        zt restart -All
+        zt restart -All -WhatIf     # which would, and which would not
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -272,9 +287,81 @@ function Restart-ZellijTerminal {
         # Start a new Claude session instead of resuming the old one.
         [switch]$Fresh,
 
+        # Every idle Claude workspace, instead of one by name.
+        [switch]$All,
+
         [string]$Session = 'claude',
         [string]$Prefix  = 'claude-'
     )
+
+    if ($All) {
+        if ($Name) {
+            Write-Error "Give a name or -All, not both. Nothing was restarted."
+            return
+        }
+        if (-not (Test-ZtClientAttached -Session $Session)) {
+            Write-Error "Nothing is attached to session '$Session', so nothing can be restarted. Run zac first."
+            return
+        }
+
+        $done = @(); $skipped = @(); $failed = @()
+        foreach ($w in @(Get-ZtWorkspaceRecords -Session $Session -Prefix $Prefix)) {
+            if ($w.State -notin @('running', 'tab-only', 'stale', 'unregistered')) { continue }
+            # What is in the pane decides, not the state: a tab whose Claude has
+            # already gone has nothing to pick up a new version.
+            $c = Get-ZtTabClaude -Session $Session -Tab $w.Tab -Prefix $Prefix
+            if (-not $c) { continue }
+
+            # Asked per workspace, just before acting. Each restart takes
+            # seconds, and an answer from before the first may be out of date.
+            $why = ''
+            if ($w.State -eq 'unregistered') { $why = 'not registered, so zt cannot start it again' }
+            elseif ($w.Kind -ne 'claude')    { $why = 'not a Claude workspace' }
+            else { $why = Get-ZtRestartBlock -Workspace $w -Pane $c.Pane -Prefix $Prefix }
+            if ($why) { $skipped += [pscustomobject]@{ Id = $w.Id; Why = $why }; continue }
+
+            if (-not $PSCmdlet.ShouldProcess("'$($w.Id)'", 'Restart')) { continue }
+            $errs = @()
+            Restart-ZellijTerminal -Name $w.Id -Fresh:$Fresh -Session $Session -Prefix $Prefix -Confirm:$false -ErrorVariable errs
+            # Only what zt itself reported. -ErrorVariable also collects errors
+            # that were handled quietly inside, and those are not failures.
+            $errs = @($errs | Where-Object { $_.Exception -is [Microsoft.PowerShell.Commands.WriteErrorException] })
+            if ($errs.Count -gt 0) { $failed += $w } else { $done += $w }
+        }
+
+        # Restarting is typing a command. Claude being in the pane again is what
+        # shows it worked.
+        $deadline = (Get-Date).AddSeconds(15)
+        $pending  = $done
+        while ($pending.Count -gt 0) {
+            $pending = @($pending | Where-Object { -not (Get-ZtTabClaude -Session $Session -Tab $_.Tab -Prefix $Prefix) })
+            if ($pending.Count -eq 0 -or (Get-Date) -ge $deadline) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        foreach ($w in $pending) {
+            Write-Error "'$($w.Id)' was stopped but Claude has not come back in its tab. Look at the tab."
+        }
+        $failed += $pending
+        $back    = @($done | Where-Object { $pending -notcontains $_ })
+
+        if (($back.Count + $skipped.Count + $failed.Count) -eq 0) {
+            if (-not $WhatIfPreference) { Write-Host 'No Claude session is open, so there was nothing to restart.' -ForegroundColor Yellow }
+            return
+        }
+        Write-Host ''
+        if ($back.Count -gt 0) {
+            Write-Host "Restarted $($back.Count): $(@($back | ForEach-Object { $_.Id }) -join ', ')" -ForegroundColor Green
+        }
+        if ($failed.Count -gt 0) {
+            Write-Host "Failed $($failed.Count): $(@($failed | ForEach-Object { $_.Id }) -join ', ')" -ForegroundColor Red
+        }
+        if ($skipped.Count -gt 0) {
+            Write-Host "Left alone $($skipped.Count):" -ForegroundColor Yellow
+            foreach ($s in $skipped) { Write-Host "  $($s.Id) - $($s.Why)" -ForegroundColor Yellow }
+            Write-Host '  Restart one by name when it is ready: zt restart <id>' -ForegroundColor DarkGray
+        }
+        return
+    }
 
     $ws = Resolve-ZtTarget -Name $Name -Title 'Restart which workspace?' -Session $Session -Prefix $Prefix
     if (-not $ws) { return }

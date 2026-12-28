@@ -183,7 +183,7 @@ There is no gallery publish and no release automation in this repository: no
 touch the network. Three things fetch, and all three only read public GitHub:
 git and winget in the installer, run in front of you; the installer's download
 of the pinned `zjstatus.wasm` (`-SkipPluginDownload` to opt out); and `zt check`
-asking for the latest Zellij and zjstatus release numbers (`-Offline` to opt
+asking for the latest zt, Zellij and zjstatus version numbers (`-Offline` to opt
 out).
 
 **Nothing written outside your user profile and the clone.** `install.ps1` says

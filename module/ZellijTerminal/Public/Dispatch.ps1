@@ -244,6 +244,7 @@ function Show-ZtHelp {
     Write-ZtHelpLine 'zt start [id]' 'open its tab and run its command'
     Write-ZtHelpLine 'zt stop [id]' 'Ctrl+C what is running, keep the shell'
     Write-ZtHelpLine 'zt restart [id]' 'stop, then resume the same Claude session'
+    Write-ZtHelpLine 'zt restart -All' 'every idle one, e.g. after a Claude update'
     Write-ZtHelpLine 'zt close [id]' 'close the TAB, keep the registration'
     Write-ZtHelpLine 'zt pick' 'choose one with the arrow keys and go to it'
     Write-Host ''

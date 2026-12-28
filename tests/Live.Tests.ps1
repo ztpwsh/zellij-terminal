@@ -594,3 +594,145 @@ Describe 'zt never types a launch command into a live Claude' {
         } finally { $script:Claude = 'C:\Users\me\.local\bin\claude.exe --name web-api' }
     }
 }
+
+Describe 'A session nobody typed into, in a folder with nothing saved' {
+    It 'finds saved conversations by folder: <Path> is <Want>' -ForEach @(
+        @{ Path = 'C:\code\my.api_v2'; Want = $true }
+        @{ Path = 'C:\code\empty';     Want = $false }
+        @{ Path = 'C:\code\never';     Want = $false }
+        @{ Path = 'C:\';               Want = $true }
+    ) {
+        $saved = $env:CLAUDE_CONFIG_DIR
+        $env:CLAUDE_CONFIG_DIR = Join-Path $TestDrive 'cc'
+        try {
+            foreach ($d in 'C--code-my-api-v2', 'C--code-empty', 'C--') {
+                $null = New-Item -ItemType Directory -Force (Join-Path $env:CLAUDE_CONFIG_DIR "projects/$d")
+            }
+            foreach ($d in 'C--code-my-api-v2', 'C--') { Set-Content (Join-Path $env:CLAUDE_CONFIG_DIR "projects/$d/x.jsonl") '{}' }
+            & (Get-Module ZellijTerminal) { param($p) Test-ZtClaudeHistory $p } $Path | Should -Be $Want
+        } finally { $env:CLAUDE_CONFIG_DIR = $saved }
+    }
+
+    It 'starts <Want> when the folder history is <History>' -ForEach @(
+        @{ History = $false; Want = "claude --name 'web-api'" }
+        @{ History = $true;  Want = "claude --continue --name 'web-api'" }
+    ) {
+        $script:History = $History; $script:Typed = ''
+        Mock -ModuleName ZellijTerminal Resolve-ZtTarget {
+            [pscustomobject]@{ Id = 'web-api'; Key = 'k'; Tab = 'web-api'; State = 'tab-only'; Kind = 'claude'
+                               Path = 'C:\code\web-api'; Session = $null; Command = '' }
+        }
+        Mock -ModuleName ZellijTerminal Get-ZtTabClaude { }
+        Mock -ModuleName ZellijTerminal Test-ZtClientAttached { $true }
+        Mock -ModuleName ZellijTerminal Test-ZtClaudeTranscript { $false }
+        Mock -ModuleName ZellijTerminal Test-ZtClaudeHistory { $script:History }
+        Mock -ModuleName ZellijTerminal Set-ZtLive { }
+        Mock -ModuleName ZellijTerminal Send-ZtKeys { $script:Typed = $Text; $true }
+        Start-ZellijTerminal web-api -Resume -SessionId x -NoFocus -Confirm:$false 3>$null 6>$null
+        $script:Typed | Should -Be $Want
+    }
+}
+
+Describe 'zt restart -All touches only what is idle' {
+    BeforeAll {
+        Import-Module (Join-Path $PSScriptRoot '..\module\ZellijTerminal\ZellijTerminal.psd1') -Force
+        $script:M = Get-Module ZellijTerminal
+        $script:NewWs = {
+            param($Id, $State = 'running', $Kind = 'claude')
+            $path = "C:\code\$Id"
+            [pscustomobject]@{ Id = $Id; Key = (& $script:M { param($p) Get-ZtKey $p } $path); Tab = $Id; State = $State
+                               Kind = $Kind; Path = $path; Session = "s-$Id"; Command = '' }
+        }
+        $script:NewSession = {
+            param($Id, $Status, $For, $SessionPid = 1)
+            [pscustomobject]@{ pid = $SessionPid; name = $Id; cwd = "C:\code\$Id"; kind = 'interactive'; status = $Status; waitingFor = $For }
+        }
+        $script:SavedPid  = $env:CLAUDE_PID
+        $script:SavedPane = $env:ZELLIJ_PANE_ID
+    }
+    AfterAll { $env:CLAUDE_PID = $script:SavedPid; $env:ZELLIJ_PANE_ID = $script:SavedPane }
+
+    BeforeEach {
+        $env:CLAUDE_PID = $null; $env:ZELLIJ_PANE_ID = $null
+        $script:Attached = $true; $script:Empty = @(); $script:Stopped = @(); $script:Started = @(); $script:NoReturn = @()
+        $script:Ws = @(& $script:NewWs api); $script:Sessions = @(& $script:NewSession api idle)
+        Mock -ModuleName ZellijTerminal Get-ZtWorkspaceRecords { $script:Ws }
+        Mock -ModuleName ZellijTerminal Get-ZtClaudeSessions   { $script:Sessions }
+        Mock -ModuleName ZellijTerminal Test-ZtClientAttached  { $script:Attached }
+        Mock -ModuleName ZellijTerminal Get-ZtLive { }
+        Mock -ModuleName ZellijTerminal Get-ZtEndedSessionId { }
+        Mock -ModuleName ZellijTerminal Start-Sleep { }
+        Mock -ModuleName ZellijTerminal Get-ZtTabClaude { if ($script:Empty -notcontains $Tab) { [pscustomobject]@{ Pane = 'terminal_3' } } }
+        Mock -ModuleName ZellijTerminal Resolve-ZtTarget { $script:Ws | Where-Object Id -eq $Name }
+        Mock -ModuleName ZellijTerminal Stop-ZellijTerminal  {
+            # A handled error, which -ErrorVariable collects all the same.
+            Get-Item 'C:\no\such\thing' -ErrorAction SilentlyContinue
+            $script:Stopped += $Name; $script:Empty += $Name
+        }
+        Mock -ModuleName ZellijTerminal Start-ZellijTerminal {
+            $script:Started += "$Name $SessionId"
+            if ($script:NoReturn -notcontains $Name) { $script:Empty = @($script:Empty | Where-Object { $_ -ne $Name }) }
+        }
+    }
+
+    It 'restarts the idle ones, resuming each, and names the rest with the reason' {
+        $script:Ws = @('api', 'web', 'docs', 'gone' | ForEach-Object { & $script:NewWs $_ }) +
+                     @((& $script:NewWs parked stopped), (& $script:NewWs loose unregistered))
+        $script:Sessions = @((& $script:NewSession api idle), (& $script:NewSession web busy),
+                             (& $script:NewSession docs waiting 'permission prompt'))
+        $script:Empty = @('parked')
+        $said = Invoke-ZellijTerminal restart -All 6>&1 | Out-String
+        $script:Started | Should -Be @('api s-api', 'gone s-gone')
+        $said | Should -Match 'Restarted 2: api, gone' -Because 'no reported status is not a reason to skip'
+        $said | Should -Match 'web - busy'
+        $said | Should -Match 'docs - waiting for you \(permission prompt\)'
+        $said | Should -Match 'loose - not registered'
+        $said | Should -Not -Match 'parked'
+    }
+
+    It 'still restarts when Claude cannot report status at all' {
+        $script:Sessions = @()
+        Restart-ZellijTerminal -All 6>$null
+        $script:Stopped | Should -Be 'api'
+    }
+
+    It 'leaves a workspace alone when any session in its folder is busy' {
+        $other = & $script:NewSession api busy; $other.name = 'something-else'
+        $script:Sessions = @((& $script:NewSession api idle), $other)
+        Restart-ZellijTerminal -All 6>$null
+        $script:Stopped.Count | Should -Be 0
+    }
+
+    It 'leaves the session it is run from, found by <_>' -ForEach 'CLAUDE_PID', 'ZELLIJ_PANE_ID' {
+        if ($_ -eq 'CLAUDE_PID') { $env:CLAUDE_PID = '1' } else { $env:ZELLIJ_PANE_ID = '3' }
+        (Restart-ZellijTerminal -All 6>&1 | Out-String) | Should -Match 'from inside it'
+        $script:Stopped.Count | Should -Be 0
+    }
+
+    It 'does nothing <Label>' -ForEach @(
+        @{ Label = 'under -WhatIf';           P = @{ WhatIf = $true };  Att = $true;  Want = '' }
+        @{ Label = 'with a name as well';     P = @{ Name = 'api' };    Att = $true;  Want = 'not both' }
+        @{ Label = 'with no client attached'; P = @{};                  Att = $false; Want = 'Nothing is attached' }
+    ) {
+        $script:Attached = $Att
+        Restart-ZellijTerminal -All @P -ErrorAction SilentlyContinue -ErrorVariable errs 6>$null
+        $script:Stopped.Count | Should -Be 0
+        "$errs" | Should -Match $Want
+    }
+
+    It 'counts a restart zt reported an error for as failed' {
+        Mock -ModuleName ZellijTerminal Stop-ZellijTerminal { Write-Error 'still running' }
+        $said = Restart-ZellijTerminal -All -ErrorAction SilentlyContinue 6>&1 | Out-String
+        $said | Should -Match 'Failed 1: api'
+        $script:Started.Count | Should -Be 0
+    }
+
+    It 'says so when Claude does not come back' {
+        $script:NoReturn = @('api'); $script:Now = [datetime]'2026-01-01'
+        Mock -ModuleName ZellijTerminal Get-Date { $script:Now = $script:Now.AddSeconds(5); $script:Now }
+        $said = Restart-ZellijTerminal -All -ErrorAction SilentlyContinue -ErrorVariable errs 6>&1 | Out-String
+        "$errs" | Should -Match 'has not come back'
+        $said   | Should -Match 'Failed 1: api'
+        $said   | Should -Not -Match 'Restarted'
+    }
+}

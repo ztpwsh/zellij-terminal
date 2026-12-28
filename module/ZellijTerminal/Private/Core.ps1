@@ -931,6 +931,23 @@ function Test-ZtClaudeTranscript {
     return $false
 }
 
+function Test-ZtClaudeHistory {
+    # Whether Claude has any saved conversation for this folder. With none,
+    # `claude --continue` exits at once and leaves the tab at a bare prompt.
+    # Claude files them under projects\<path, every non-alphanumeric a dash>.
+    # $true when that cannot be checked, which lets claude decide.
+    param([string]$Path)
+    $root = $env:CLAUDE_CONFIG_DIR
+    if (-not $root) { $root = Join-Path $HOME '.claude' }
+    $projects = Join-Path $root 'projects'
+    $name     = $Path.TrimEnd('\', '/') -replace '[^a-zA-Z0-9]', '-'
+    # Claude shortens very long names, so this one could not be found by name.
+    if ($name.Length -gt 180 -or -not (Test-Path -LiteralPath $projects)) { return $true }
+    if ($Path -match '^[a-zA-Z]:[\\/]?$') { $name = $Path.Substring(0, 1) + '--' }
+    return [bool](Get-ChildItem -LiteralPath (Join-Path $projects $name) -Filter '*.jsonl' -File -ErrorAction Ignore |
+                  Select-Object -First 1)
+}
+
 function Get-ZtEndedSessionId {
     # The session id of the last conversation that ENDED in a workspace. The
     # hook moves the live record to ended\ on SessionEnd rather than deleting
@@ -1649,6 +1666,70 @@ function Get-ZtTabClaude {
         }
     }
     return $null
+}
+
+function Get-ZtClaudeSessions {
+    <#
+        Every Claude session on this machine and whether it is busy, as Claude
+        itself reports it. Nothing when Claude cannot say - an older version, or
+        no claude on PATH.
+
+        `status` is idle, busy or waiting. Measured on 2.1.358: a session whose
+        turn is over but whose background shell or agent still runs says busy,
+        and one at a permission prompt says waiting. The hook's flag files
+        cannot tell those apart from idle.
+    #>
+    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { return }
+    try {
+        $raw = & claude agents --json 2>$null | Out-String
+        if ($LASTEXITCODE -ne 0 -or $raw.Trim() -notmatch '^\[') { return }
+        $all = @($raw | ConvertFrom-Json -ErrorAction Stop)
+    } catch { return }
+    return ($all | Where-Object { (Get-ZtProp $_ 'kind') -eq 'interactive' })
+}
+
+function Get-ZtRestartBlock {
+    <#
+        Why `zt restart -All` must leave this workspace alone, or '' when it is
+        fine to restart. Only what Claude SAYS is active blocks: with no answer,
+        restarting is the caller's decision, and they have made it.
+
+        A session is matched by the pid in the live record, by the --name zt
+        gave it, or by its folder. ANY active match blocks: a second Claude in
+        the same folder may own the record, and its answer is not this one's.
+    #>
+    param($Workspace, [string]$Pane, [string]$Prefix = 'claude-')
+
+    if ($Pane -and $env:ZELLIJ_PANE_ID -and $Pane -eq "terminal_$($env:ZELLIJ_PANE_ID)") {
+        return 'you are running this from inside it'
+    }
+
+    $recPid = ''
+    foreach ($l in @(Get-ZtLive)) {
+        if ((Get-ZtProp $l 'key') -eq $Workspace.Key) { $recPid = "$(Get-ZtProp $l 'pid')"; break }
+    }
+    if ($recPid -and $recPid -eq $env:CLAUDE_PID) { return 'you are running this from inside it' }
+    $name = Get-ZtSessionName -Tab $Workspace.Tab -Prefix $Prefix
+
+    $mine = @(Get-ZtClaudeSessions | Where-Object {
+        $cwd = Get-ZtProp $_ 'cwd'
+        ($recPid -and "$(Get-ZtProp $_ 'pid')" -eq $recPid) -or
+        ((Get-ZtProp $_ 'name') -eq $name) -or
+        ($cwd -and (Get-ZtKey $cwd) -eq $Workspace.Key)
+    })
+    foreach ($s in $mine) {
+        if ($env:CLAUDE_PID -and "$(Get-ZtProp $s 'pid')" -eq $env:CLAUDE_PID) {
+            return 'you are running this from inside it'
+        }
+        $status = Get-ZtProp $s 'status'
+        if ($status -eq 'busy') { return 'busy, or has background work running' }
+        $for = Get-ZtProp $s 'waitingFor'
+        if ($status -eq 'waiting') {
+            if ($for) { return "waiting for you ($for)" }
+            return 'waiting for you'
+        }
+    }
+    return ''
 }
 
 function Test-ZtExitPrompt {

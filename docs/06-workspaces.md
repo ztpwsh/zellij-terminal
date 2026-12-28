@@ -26,6 +26,7 @@ zt add .              # register the folder you are standing in
 zt start api          # open its tab and run its command
 zt stop api           # Ctrl+C what is running, keep the shell
 zt restart api        # stop, then resume the same Claude session
+zt restart -All       # every idle one, to pick up a Claude Code update
 zt close api          # close the tab, keep the registration
 zt move api first     # reorder the bar: left, right, first, last, or a position
 zt unregister api     # forget it - the folder is untouched. Also: rm, remove, forget
@@ -234,6 +235,19 @@ Code update, Ctrl+C twice. On `SessionEnd` the hook moves the live record to
 `%LOCALAPPDATA%\ZellijTerminal\ended\` instead of deleting it, and `zt restart`
 falls back to the id it finds there. Run it from any tab; it types into the
 workspace's own.
+
+**After `claude update`, `zt restart -All`.** A running session keeps the version
+it started with. `-All` restarts every open Claude workspace that is idle, one
+after another, and checks Claude is back in each tab. It asks Claude itself which
+are idle (`claude agents --json`), so it leaves alone, and lists with the reason:
+
+- one that is mid-turn, or whose background shells or agents are still running;
+- one waiting for you, at a permission prompt say;
+- the one you run it from.
+
+If Claude reports no status for a session, it is restarted. Restart the ones left
+alone by name when they are ready. `zt restart -All -WhatIf` shows the
+split without touching anything. Text typed into a session but not sent is lost.
 
 ---
 

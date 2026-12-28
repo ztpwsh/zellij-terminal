@@ -20,6 +20,7 @@
 | `zt start <id>` | open its tab and run it; `-Resume` for the previous Claude session |
 | `zt stop <id>` | Ctrl+C what's running, leave the tab as a shell; stops a Claude session's background tasks too |
 | `zt restart <id>` | stop, then resume; `-Fresh` for a new session |
+| `zt restart -All` | the same for every **idle** Claude workspace, e.g. after a Claude Code update. Busy ones are left alone and listed; `-WhatIf` to look first |
 | `zt close <id>` | close the tab, keep the registration |
 | `zt move <id> <where>` | move its tab: `left`, `right`, `first` (just after home), `last`, or a position counting home as 1. Keys: `Ctrl+g`, `Alt+i` / `Alt+o`, `Ctrl+g` |
 | `zt sync` | drop live records whose tabs are gone |
@@ -30,7 +31,7 @@
 | `zt go` / `next` / `prev` | jump to whoever's waiting, or cycle |
 | `zt attach` (`zac`) | attach, or focus the window already attached |
 | `zt roots` / `zt root <name> <path>` | what root names mean on this device |
-| `zt check` | the layer check, plus whether Zellij or zjstatus has a newer release (reported, never installed) |
+| `zt check` | the layer check, headed with the `zt` version, plus whether zt, Zellij or zjstatus has a newer one (reported, never installed) |
 | `zt sessions` | Zellij **sessions** — the level above tabs |
 | `zt sessions kill <name>` | stop a stray session; `-Delete` to forget it too |
 | `zt dock` | pin the workspace band to the Command Palette dock |

@@ -19,7 +19,7 @@ param(
     [string]$Session = 'claude',
     [string]$Prefix  = 'claude-',
 
-    # Do not ask GitHub whether Zellij or zjstatus has a newer release.
+    # Do not ask GitHub whether zt, Zellij or zjstatus has a newer release.
     [switch]$Offline
 )
 
@@ -42,6 +42,62 @@ function Get-LatestReleaseVersion {
         if ($m.Success) { return [version]$m.Value }
     } catch { }
     return $null
+}
+
+function Get-PublishedZtVersion {
+    # The version on the public repo's main branch, or $null when it cannot be
+    # asked. main rather than a release: main is what a `git pull` gets you, and
+    # zt publishes tags, not GitHub releases. The owner comes from ProjectUri so
+    # a fork asks about itself; an unstamped tree names no real repo and gets no
+    # answer.
+    param([string]$Manifest)
+    $repo = [regex]::Match($Manifest, "ProjectUri\s*=\s*'https://github\.com/([\w.-]+/[\w.-]+)'")
+    if (-not $repo.Success) { return $null }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $uri = "https://raw.githubusercontent.com/$($repo.Groups[1].Value)/main/module/ZellijTerminal/ZellijTerminal.psd1"
+        $m = [regex]::Match([string](Invoke-RestMethod -Uri $uri -TimeoutSec 5 -ErrorAction Stop), "ModuleVersion\s*=\s*'([\d.]+)'")
+        if ($m.Success) { return [version]$m.Groups[1].Value }
+    } catch { }
+    return $null
+}
+
+function Compare-ConfigText {
+    <#
+        Which settings two config files do not share. Comments, blank lines and
+        spacing are ignored: they change nothing Zellij does. Extra is in the
+        deployed file only, Missing in the repo's only.
+    #>
+    param([string]$Deployed, [string]$Repo)
+
+    $sides = @{}
+    foreach ($side in 'Deployed', 'Repo') {
+        $text = $Deployed
+        if ($side -eq 'Repo') { $text = $Repo }
+        $list = New-Object System.Collections.ArrayList
+        foreach ($line in ($text -split "`r?`n")) {
+            $t = ($line.Trim() -replace '\s+', ' ')
+            if ($t -and -not $t.StartsWith('//')) { [void]$list.Add($t) }
+        }
+        $sides[$side] = $list
+    }
+
+    $missing   = New-Object System.Collections.ArrayList
+    $extra     = New-Object System.Collections.ArrayList
+    $sameOrder = (($sides['Deployed'] -join "`n") -ceq ($sides['Repo'] -join "`n"))
+    [void]$extra.AddRange($sides['Deployed'])
+    foreach ($t in $sides['Repo']) {
+        # Remove takes one occurrence, so a line repeated in one file counts.
+        if ($extra.Contains($t)) { $extra.Remove($t) } else { [void]$missing.Add($t) }
+    }
+    return [pscustomobject]@{ Same = $sameOrder; Extra = @($extra); Missing = @($missing) }
+}
+
+function Format-ConfigLines {
+    param([string[]]$Lines, [int]$Max = 5)
+    $out = (@($Lines | Select-Object -First $Max) -join ' | ')
+    if ($Lines.Count -gt $Max) { $out += " | and $($Lines.Count - $Max) more" }
+    return $out
 }
 
 function Add-Result {
@@ -140,8 +196,20 @@ function Get-RegisteredTabBases {
 }
 
 Write-Host ''
-Write-Host '  Macro pad rig - layer check' -ForegroundColor Cyan
-Write-Host '  ---------------------------' -ForegroundColor Cyan
+# Read from this clone's manifest rather than from an installed module, so the
+# heading is right before anything is installed.
+$ztManifest = ''
+$ztVersion  = $null
+$ztPsd      = Join-Path $PSScriptRoot '..\module\ZellijTerminal\ZellijTerminal.psd1'
+if (Test-Path -LiteralPath $ztPsd) {
+    $ztManifest = Get-Content -LiteralPath $ztPsd -Raw
+    $m = [regex]::Match($ztManifest, "ModuleVersion\s*=\s*'([\d.]+)'")
+    if ($m.Success) { $ztVersion = [version]$m.Groups[1].Value }
+}
+$heading = 'zt - layer check'
+if ($ztVersion) { $heading = "zt $ztVersion - layer check" }
+Write-Host "  $heading" -ForegroundColor Cyan
+Write-Host "  $('-' * $heading.Length)" -ForegroundColor Cyan
 Write-Host ''
 
 # ===========================================================================
@@ -573,6 +641,21 @@ if (Test-Path -LiteralPath $hookLog) {
 # ===========================================================================
 Add-Result 'env' 'PowerShell' 'INFO' $PSVersionTable.PSVersion.ToString()
 
+if ($ztVersion -and -not $Offline) {
+    $latestZt = Get-PublishedZtVersion $ztManifest
+    if (-not $latestZt) {
+        Add-Result 'env' 'zt up to date' 'INFO' "$ztVersion - could not read the published version to compare"
+    } elseif ($ztVersion -lt $latestZt) {
+        $ztClone = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+        Add-Result 'env' 'zt up to date' 'WARN' (
+            "$ztVersion here, $latestZt published. Update with: git -C `"$ztClone`" pull   then open a new shell")
+    } elseif ($ztVersion -gt $latestZt) {
+        Add-Result 'env' 'zt up to date' 'PASS' "$ztVersion, ahead of the published $latestZt"
+    } else {
+        Add-Result 'env' 'zt up to date' 'PASS' "$ztVersion, the latest published"
+    }
+}
+
 # BEHIND IS SAID, NEVER FIXED. Nothing in zt upgrades Zellij: 0.45 made paste
 # cost about a second per character here, so a new Zellij is something to read
 # the release notes for first. zjstatus is pinned instead - install.ps1 fetches
@@ -663,12 +746,23 @@ if (Test-Path -LiteralPath $zjCfg) {
     # failure - it looks like Zellij ignoring settings that were never applied.
     $repoCfg = Join-Path $PSScriptRoot '..\zellij\config.kdl'
     if (Test-Path -LiteralPath $repoCfg) {
-        $a = (Get-Content -LiteralPath $zjCfg   -Raw) -replace '\s',''
-        $b = (Get-Content -LiteralPath $repoCfg -Raw) -replace '\s',''
-        if ($a -eq $b) {
+        # Name the lines, and never say "copy it over": a deployed file that is
+        # the repo's plus somebody's own settings is healthy, and copying would
+        # delete exactly those. Only a line the repo has and yours lacks is drift.
+        $diff = Compare-ConfigText -Deployed (Get-Content -LiteralPath $zjCfg -Raw) -Repo (Get-Content -LiteralPath $repoCfg -Raw)
+        if ($diff.Same) {
             Add-Result 'env' 'Config matches repo' 'PASS' 'Deployed copy is current'
+        } elseif ($diff.Missing.Count -gt 0) {
+            $detail = "Yours lacks $($diff.Missing.Count) line(s) zt ships: $(Format-ConfigLines $diff.Missing)."
+            if ($diff.Extra.Count -gt 0) {
+                $detail += " Only in yours: $(Format-ConfigLines $diff.Extra)."
+            }
+            Add-Result 'env' 'Config matches repo' 'WARN' "$detail Compare $zjCfg with zellij\config.kdl before changing either"
+        } elseif ($diff.Extra.Count -gt 0) {
+            Add-Result 'env' 'Config matches repo' 'PASS' (
+                "Current, plus $($diff.Extra.Count) line(s) of your own: $(Format-ConfigLines $diff.Extra)")
         } else {
-            Add-Result 'env' 'Config matches repo' 'WARN' "Differs from zellij\config.kdl - copy it to $zjCfg"
+            Add-Result 'env' 'Config matches repo' 'WARN' "Same lines as zellij\config.kdl in a different order - compare it with $zjCfg"
         }
     }
 } else {

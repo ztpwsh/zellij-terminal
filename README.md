@@ -32,7 +32,8 @@ the list — a hook writes a small record, and `zt` picks it up.
 
 **Stop, restart, park.** `zt stop api` exits what is running, background tasks
 included, and leaves the tab as a shell. `zt restart api` **resumes the same Claude conversation** — the hook
-recorded its session id. `zt park` stops everything and remembers it; `zt
+recorded its session id. `zt restart -All` does that for every idle session, which
+is how they pick up a Claude Code update. `zt park` stops everything and remembers it; `zt
 restore` brings it back, resuming each conversation.
 
 **One project list across several machines.** Definitions are `{root, rel}` — a
