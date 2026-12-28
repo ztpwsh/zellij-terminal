@@ -721,7 +721,7 @@ Describe 'zt restart -All touches only what is idle' {
     }
 
     It 'counts a restart zt reported an error for as failed' {
-        Mock -ModuleName ZellijTerminal Stop-ZellijTerminal { Write-Error 'still running' }
+        Mock -ModuleName ZellijTerminal Stop-ZellijTerminal { Write-Error 'still running' -ErrorAction Continue }
         $said = Restart-ZellijTerminal -All -ErrorAction SilentlyContinue 6>&1 | Out-String
         $said | Should -Match 'Failed 1: api'
         $script:Started.Count | Should -Be 0
